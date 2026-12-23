@@ -5,6 +5,7 @@
   const BY_ID = Object.fromEntries(Q.map((q) => [q.id, q]));
   const KANA = ["ア", "イ", "ウ", "エ", "オ", "カ", "キ", "ク", "ケ", "コ"];
   const KEY = "fe-drill-v1";
+  const EXAM_KEY = "fe-drill-exam-v1"; // 途中の試験
   const EXAM_LEN = 60;
   const EXAM_MIN = 90;
   // 科目B 模擬試験：本番と同じ 20問(アルゴリズム16・セキュリティ4)・100分
@@ -95,16 +96,34 @@
 
   // ---------- 保存 ----------
   const blank = () => ({ st: {}, fl: {}, days: {}, known: {}, mist: {}, set: { skip: false, goal: 20, exam: "", conf: true, hide: true } });
+  const isMap = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+  // 記録の形が正しいか。入っていない項目はよいが、形が違うものは読み込まない(画面が出なくなるため)
+  function validStore(d) {
+    if (!isMap(d) || !isMap(d.st)) return false;
+    if (["fl", "days", "known", "mist", "set"].some((k) => d[k] != null && !isMap(d[k]))) return false;
+    const num = (v) => Number.isFinite(v) && v >= 0;
+    return Object.values(d.st).every((s) => isMap(s) && num(s.n) && num(s.ok) && num(s.streak)) &&
+      Object.values(d.days || {}).every(num) && Object.values(d.mist || {}).every(num) &&
+      (!d.set || ((d.set.goal === undefined || (num(d.set.goal) && d.set.goal > 0)) && (d.set.exam == null || typeof d.set.exam === "string")));
+  }
   let store = load();
   function load() {
     try {
       const raw = localStorage.getItem(KEY);
       if (!raw) return blank();
       const d = JSON.parse(raw);
-      return { ...blank(), ...d, set: { ...blank().set, ...(d.set || {}) }, days: d.days || {}, known: d.known || {}, mist: d.mist || {} };
+      if (!validStore(d)) {
+        // 前に壊れた記録を読み込んでいた場合。中身は別の名前で残して、まっさらから始める
+        localStorage.setItem(KEY + "-broken", raw);
+        return blank();
+      }
+      return fill(d);
     } catch (e) {
       return blank();
     }
+  }
+  function fill(d) {
+    return { ...blank(), ...d, set: { ...blank().set, ...(d.set || {}) }, days: d.days || {}, known: d.known || {}, fl: d.fl || {}, mist: d.mist || {} };
   }
   function save() {
     try { localStorage.setItem(KEY, JSON.stringify(store)); } catch (e) { /* 保存できない環境でも動かす */ }
@@ -213,8 +232,39 @@
   }
   const orderOf = (id) => (session.order && session.order[id]) || BY_ID[id].c.map((_, i) => i);
 
+  // ---------- 試験の途中保存 ----------
+  // 採点前の試験を1つだけ残す。時間は、開いている間だけ進む
+  const examOn = () => !!session && session.exam && !session.graded;
+  function keepExam() {
+    if (!examOn() || !Object.keys(session.answers).length) return;
+    const { title, ids, order, i, answers, minutes } = session;
+    try { localStorage.setItem(EXAM_KEY, JSON.stringify({ title, ids, order, i, answers, minutes, used: Date.now() - session.startedAt })); } catch (e) { /* 保存できない環境でも動かす */ }
+  }
+  function dropExam() {
+    try { localStorage.removeItem(EXAM_KEY); } catch (e) { /* 何もしない */ }
+  }
+  function savedExam() {
+    try {
+      const d = JSON.parse(localStorage.getItem(EXAM_KEY));
+      const okId = (id) => BY_ID[id] && Array.isArray(d.order[id]) && d.order[id].length === BY_ID[id].c.length &&
+        d.order[id].every((x) => BY_ID[id].c[x] !== undefined);
+      const good = isMap(d) && Array.isArray(d.ids) && d.ids.length && isMap(d.order) && isMap(d.answers) && d.ids.every(okId) &&
+        Object.keys(d.answers).every((id) => d.ids.includes(id)) && Number.isInteger(d.i) && d.i >= 0 && d.i < d.ids.length &&
+        Number.isFinite(d.used) && d.used >= 0 && Number.isFinite(d.minutes);
+      return good ? d : null;
+    } catch (e) { return null; }
+  }
+  function resumeExam() {
+    const d = savedExam();
+    if (!d) { render(); return; }
+    session = { ...makeSession(d.title, d.ids, true, d.minutes), order: d.order, answers: d.answers, i: d.i, startedAt: Date.now() - d.used };
+    go("quiz");
+  }
+
+  // 途中の試験があるときに別の試験を始めようとしたら、先に聞く
   function begin(title, ids, exam = false, minutes = EXAM_MIN) {
     if (!ids.length) return;
+    if (exam && savedExam()) { ask = { kind: "start", args: [title, ids, exam, minutes] }; render(); return; }
     session = makeSession(title, ids, exam, minutes);
     go("quiz");
   }
@@ -264,6 +314,7 @@
     if (choice === undefined) return;
     if (session.exam) {
       session.answers[id] = choice;
+      keepExam();
       render();
       return;
     }
@@ -323,6 +374,7 @@
   function next() {
     if (session.i < session.ids.length - 1) {
       session.i += 1;
+      keepExam();
       render();
       window.scrollTo(0, 0);
     } else if (session.review) {
@@ -335,16 +387,18 @@
     }
   }
   function prev() {
-    if (session.i > 0) { session.i -= 1; render(); window.scrollTo(0, 0); }
+    if (session.i > 0) { session.i -= 1; keepExam(); render(); window.scrollTo(0, 0); }
   }
   function grade() {
     session.ids.forEach((id) => record(id, id in session.answers && session.answers[id] === BY_ID[id].a));
     session.graded = true;
+    dropExam();
     session.endedAt = Date.now();
     save();
     go("result");
   }
   function quit() {
+    if (examOn() && Object.keys(session.answers).length) { ask = { kind: "quit" }; render(); return; }
     if (session && !session.exam && !session.review && Object.keys(session.answers).length) {
       session.ids = session.ids.filter((id) => id in session.answers);
       session.endedAt = Date.now();
@@ -377,14 +431,36 @@
 
   function render() {
     clearInterval(timerId);
+    if (ask && ask.kind === "quit" && !examOn()) ask = null;
     const views = { home, cats, words, stats, quiz, result };
     const tabbed = ["home", "cats", "words", "stats"].includes(screen);
     app.className = tabbed ? "has-tabs" : "";
-    app.innerHTML = views[screen]() + (tabbed ? tabbar() : "");
+    app.innerHTML = views[screen]() + (tabbed ? tabbar() : "") + (ask ? askView() : "");
+    if (ask) { const b = app.querySelector(".ask .btn"); if (b) b.focus({ preventScroll: true }); }
     if (screen === "quiz" && session.exam && !session.graded) {
       tick();
       timerId = setInterval(tick, 1000);
     }
+  }
+
+  // ---------- 確認 ----------
+  let ask = null;
+  function askView() {
+    const saved = ask.kind === "quit" ? session : savedExam();
+    if (!saved) return "";
+    const n = `${saved.ids.length}問のうち${Object.keys(saved.answers).length}問`;
+    const [head, text, btns] = ask.kind === "quit"
+      ? [`${esc(session.title)}をやめますか？`, `${n}まで答えています。ホームから続きを再開できます。止めている間、時間は進みません。`,
+        '<button class="btn primary" data-act="exam-later">続きは後でやる</button><button class="btn" data-act="ask-close">試験に戻る</button>']
+      : ["途中の試験があります", `${esc(saved.title)}を、${n}まで答えています。`,
+        '<button class="btn primary" data-act="exam-resume">続きをやる</button><button class="btn" data-act="exam-new">前の答えを消して、新しく始める</button><button class="btn" data-act="ask-close">閉じる</button>'];
+    return `<div class="ask-wrap"><div class="ask" role="alertdialog" aria-modal="true" aria-labelledby="ask-h" aria-describedby="ask-p"><h2 id="ask-h">${head}</h2><p id="ask-p">${text}</p>${btns}</div></div>`;
+  }
+  function resumeRow() {
+    const d = savedExam();
+    if (!d) return "";
+    const left = Math.ceil(d.minutes - d.used / 60000);
+    return `<button class="row-btn" data-act="exam-resume">${I.timer}<span>${esc(d.title)}の続き<small class="row-note">${Object.keys(d.answers).length}/${d.ids.length}問・${left > 0 ? `残り${left}分` : "時間切れ"}</small></span>${I.arrow}</button>`;
   }
 
   // ---------- ホーム ----------
@@ -429,6 +505,7 @@
         <div class="goal-bar" aria-label="今日の目標 ${today}/${goal}問"><i style="width:${Math.min(1, today / goal) * 100}%"></i></div>
       </section>
 
+      ${resumeRow()}
       ${cta}
 
       <div class="tiles">
@@ -560,13 +637,12 @@
   function restoreFrom(text) {
     let obj;
     try { obj = JSON.parse(String(text).trim()); } catch (e) { obj = null; }
-    if (!obj || obj.app !== "fe-drill" || !obj.data || typeof obj.data.st !== "object") {
-      backupMsg = "読み込めませんでした。FEドリルで書き出した記録を、そのまま全部貼り付けてください。";
+    if (!obj || obj.app !== "fe-drill" || !obj.data || !validStore(obj.data)) {
+      backupMsg = "読み込めませんでした。今の記録はそのままです。FEドリルで書き出した記録を、そのまま全部貼り付けてください。";
       render();
       return;
     }
-    const d = obj.data;
-    store = { ...blank(), ...d, set: { ...blank().set, ...(d.set || {}) }, days: d.days || {}, known: d.known || {}, fl: d.fl || {}, mist: d.mist || {} };
+    store = fill(obj.data);
     save();
     backupMsg = `復元しました(${Object.keys(store.st).length}問分の記録)。`;
     render();
@@ -817,6 +893,7 @@
     const a = Math.abs(left);
     el.textContent = (left < 0 ? "+" : "") + String(Math.floor(a / 60)).padStart(2, "0") + ":" + String(a % 60).padStart(2, "0");
     el.parentElement.classList.toggle("over", left < 0);
+    if (sec % 15 === 0) keepExam();
   }
 
   // ---------- 用語の説明シート ----------
@@ -927,6 +1004,10 @@
       case "prev": prev(); break;
       case "grade": grade(); break;
       case "quit": quit(); break;
+      case "ask-close": ask = null; render(); break;
+      case "exam-later": keepExam(); ask = null; session = null; go("home"); break;
+      case "exam-resume": ask = null; resumeExam(); break;
+      case "exam-new": { const a = ask.args; ask = null; dropExam(); begin(...a); break; }
       case "done": session = null; go("home"); break;
       case "flag": {
         const id = session.ids[session.i];
@@ -941,7 +1022,7 @@
       }
       case "reset-ask": confirmReset = true; render(); break;
       case "reset-cancel": confirmReset = false; render(); break;
-      case "reset-do": store = blank(); save(); confirmReset = false; backupOpen = false; backupMsg = ""; go("home"); break;
+      case "reset-do": store = blank(); save(); dropExam(); confirmReset = false; backupOpen = false; backupMsg = ""; go("home"); break;
       case "wmode":
         wordMode = el.dataset.mode;
         if (wordMode === "cards") buildDeck();
@@ -1008,7 +1089,11 @@
       r.readAsText(t.files[0]);
     }
   });
+  // アプリを閉じたり切り替えたりしたときも、試験の途中を残す
+  document.addEventListener("visibilitychange", () => { if (document.hidden) keepExam(); });
+  window.addEventListener("pagehide", keepExam);
   document.addEventListener("keydown", (e) => {
+    if (ask) { if (e.key === "Escape") { ask = null; render(); } return; }
     if (!sheet.hidden) { if (e.key === "Escape") closeTerm(); return; }
     if (e.target.classList && e.target.classList.contains("term") && (e.key === "Enter" || e.key === " ")) {
       openTerm(e.target.dataset.term); e.preventDefault(); return;
